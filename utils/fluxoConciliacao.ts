@@ -17,7 +17,7 @@ export interface ParcelaFluxo {
   data_pagamento?: string | null;
   status: string;
   clientes?: { nome: string } | null;
-  contratos?: { descricao?: string; tipo?: string; repasse_percentual?: number | null } | null;
+  contratos?: { descricao?: string; tipo?: string; tipo_extra?: string | null; repasse_percentual?: number | null } | null;
 }
 
 export interface Liquidacao { data: string; diasAtraso: number }
@@ -35,6 +35,8 @@ export interface CelulaMes {
 export interface LinhaFluxo {
   clienteId: string;
   nome: string;
+  /** Tipo do extra (ex.: Seguros); vazio no planejamento. */
+  subgrupo: string;
   meses: CelulaMes[];
   totalRecebido: number;
   totalAberto: number;
@@ -43,9 +45,17 @@ export interface LinhaFluxo {
   emAtraso: boolean;
 }
 
+export interface SubgrupoFluxo {
+  nome: string;
+  linhas: LinhaFluxo[];
+  total: LinhaFluxo;
+}
+
 export interface BlocoFluxo {
   grupo: GrupoFluxo;
   linhas: LinhaFluxo[];
+  /** Extras separados por tipo; vazio no planejamento. */
+  subgrupos: SubgrupoFluxo[];
   total: LinhaFluxo;
 }
 
@@ -78,13 +88,15 @@ const diasEntre = (de: string, ate: string) =>
   Math.round((Date.parse(`${ate}T00:00:00Z`) - Date.parse(`${de}T00:00:00Z`)) / 86400000);
 
 export const grupoDaParcela = (p: ParcelaFluxo): GrupoFluxo => p.contratos?.tipo === 'planejamento' ? 'planejamento' : 'extra';
+export const SEM_TIPO_EXTRA = 'Outros extras';
+export const subgrupoDaParcela = (p: ParcelaFluxo) => grupoDaParcela(p) === 'extra' ? (p.contratos?.tipo_extra || SEM_TIPO_EXTRA) : '';
 export const liquidoPrevisto = (p: ParcelaFluxo) => (Number(p.valor_previsto) || 0) * ((p.contratos?.repasse_percentual || 100) / 100);
 export const parcelaAberta = (p: ParcelaFluxo) => ABERTOS.includes(p.status);
 export const parcelaVencida = (p: ParcelaFluxo, hoje: string) => parcelaAberta(p) && dia(p.data_vencimento) < hoje;
 
 const celulaVazia = (): CelulaMes => ({ recebido: 0, emAberto: 0, vencido: 0, diasVencido: 0, liquidacoes: [] });
-const linhaVazia = (clienteId: string, nome: string): LinhaFluxo => ({
-  clienteId, nome, meses: Array.from({ length: 12 }, celulaVazia),
+const linhaVazia = (clienteId: string, nome: string, subgrupo = ''): LinhaFluxo => ({
+  clienteId, nome, subgrupo, meses: Array.from({ length: 12 }, celulaVazia),
   totalRecebido: 0, totalAberto: 0, saldoAnterior: 0, emAtraso: false,
 });
 
@@ -101,9 +113,10 @@ export const montarFluxo = (parcelas: ParcelaFluxo[], opcoes: OpcoesFluxo): { bl
     const vencimento = dia(p.data_vencimento);
     const pagamento = dia(p.data_pagamento);
     const grupo = grupoDaParcela(p);
-    const chave = `${grupo}:${p.cliente_id}`;
+    const subgrupo = subgrupoDaParcela(p);
+    const chave = `${grupo}:${subgrupo}:${p.cliente_id}`;
     const linha = () => {
-      if (!linhas.has(chave)) linhas.set(chave, linhaVazia(p.cliente_id, p.clientes?.nome || 'Cliente não identificado'));
+      if (!linhas.has(chave)) linhas.set(chave, linhaVazia(p.cliente_id, p.clientes?.nome || 'Cliente não identificado', subgrupo));
       return linhas.get(chave)!;
     };
     const venceNoAno = anoDe(vencimento) === ano;
@@ -146,16 +159,9 @@ export const montarFluxo = (parcelas: ParcelaFluxo[], opcoes: OpcoesFluxo): { bl
   });
 
   const alvo = normalizar((opcoes.termo || '').trim());
-  const blocos = (['planejamento', 'extra'] as GrupoFluxo[]).map(grupo => {
-    const doGrupo = Array.from(linhas.entries())
-      .filter(([chave]) => chave.startsWith(`${grupo}:`))
-      .map(([, l]) => l)
-      .filter(l => !alvo || normalizar(l.nome).includes(alvo))
-      .filter(l => !opcoes.soAtraso || l.emAtraso)
-      .sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
-
-    const total = linhaVazia('', grupo === 'planejamento' ? 'Planejamento' : 'Extras');
-    doGrupo.forEach(l => {
+  const somar = (lista: LinhaFluxo[], nome: string) => {
+    const total = linhaVazia('', nome);
+    lista.forEach(l => {
       l.meses.forEach((c, i) => {
         total.meses[i].recebido += c.recebido;
         total.meses[i].emAberto += c.emAberto;
@@ -166,7 +172,24 @@ export const montarFluxo = (parcelas: ParcelaFluxo[], opcoes: OpcoesFluxo): { bl
       total.saldoAnterior += l.saldoAnterior;
       total.emAtraso = total.emAtraso || l.emAtraso;
     });
-    return { grupo, linhas: doGrupo, total };
+    return total;
+  };
+
+  const blocos = (['planejamento', 'extra'] as GrupoFluxo[]).map(grupo => {
+    const doGrupo = Array.from(linhas.entries())
+      .filter(([chave]) => chave.startsWith(`${grupo}:`))
+      .map(([, l]) => l)
+      .filter(l => !alvo || normalizar(l.nome).includes(alvo))
+      .filter(l => !opcoes.soAtraso || l.emAtraso)
+      .sort((a, b) => a.nome.localeCompare(b.nome, 'pt-BR'));
+
+    const nomesSub = Array.from(new Set(doGrupo.map(l => l.subgrupo).filter(Boolean)))
+      .sort((a, b) => a === SEM_TIPO_EXTRA ? 1 : b === SEM_TIPO_EXTRA ? -1 : a.localeCompare(b, 'pt-BR'));
+    const subgrupos = nomesSub.map(nome => {
+      const doSub = doGrupo.filter(l => l.subgrupo === nome);
+      return { nome, linhas: doSub, total: somar(doSub, nome) };
+    });
+    return { grupo, linhas: doGrupo, subgrupos, total: somar(doGrupo, grupo === 'planejamento' ? 'Planejamento' : 'Extras') };
   });
 
   return { blocos, resumo };
