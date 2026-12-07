@@ -20,6 +20,9 @@ export interface Parcela {
     tipo: string;
     repasse_percentual: number;
     prazo_recebimento_dias: number;
+    padrao_id?: string | null;
+    /** Tipo do padrão do contrato extra (ex.: Seguros), preenchido só pelo fluxo anual. */
+    tipo_extra?: string | null;
   };
 }
 
@@ -32,9 +35,22 @@ export const financeiroService = {
     const inicio = `${ano}-01-01`;
     const fim = `${ano}-12-31`;
     const fimPagamento = `${ano + 1}-01-01`;
+    // padrao_id não tem FK: o tipo do extra (Seguros, Consultoria...) é resolvido em memória.
+    const [parcelas, { data: padroes, error }] = await Promise.all([
+      this.lerFluxoAno(inicio, fim, fimPagamento),
+      supabase.from('padroes_contrato_extra').select('id, tipo'),
+    ]);
+    if (error) throw error;
+    const tipoPorPadrao = new Map((padroes || []).map((p: any) => [p.id, p.tipo as string]));
+    return parcelas.map(p => p.contratos
+      ? { ...p, contratos: { ...p.contratos, tipo_extra: tipoPorPadrao.get(p.contratos.padrao_id || '') || null } }
+      : p);
+  },
+
+  async lerFluxoAno(inicio: string, fim: string, fimPagamento: string): Promise<Parcela[]> {
     return buscarTodos<Parcela>(() => supabase
       .from('financeiro_parcelas')
-      .select('*, clientes (nome), contratos (descricao, tipo, repasse_percentual, prazo_recebimento_dias)')
+      .select('*, clientes (nome), contratos (descricao, tipo, padrao_id, repasse_percentual, prazo_recebimento_dias)')
       .not('status', 'in', '("cancelado","pausado")')
       .or([
         `and(data_vencimento.gte.${inicio},data_vencimento.lte.${fim})`,
