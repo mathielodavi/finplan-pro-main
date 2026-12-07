@@ -5,19 +5,7 @@ import { dividasService } from './dividasService';
 import { protecaoService } from './protecaoService';
 import { inicioEfetivoContrato } from '../utils/contratoHeranca';
 import { aoInvalidarVisaoGeral } from '../utils/cacheVisaoGeral';
-
-const TAMANHO_PAGINA = 1000; // limite de linhas por resposta do PostgREST/Supabase
-
-/** Busca todas as linhas de uma consulta, paginando com range() — evita o truncamento em 1.000 linhas. */
-const buscarTodos = async <T = any>(montar: () => any): Promise<T[]> => {
-  const linhas: T[] = [];
-  for (let inicio = 0; ; inicio += TAMANHO_PAGINA) {
-    const { data, error } = await montar().range(inicio, inicio + TAMANHO_PAGINA - 1);
-    if (error) throw error;
-    linhas.push(...((data || []) as T[]));
-    if (!data || data.length < TAMANHO_PAGINA) return linhas;
-  }
-};
+import { buscarTodos } from './paginacao';
 
 /**
  * Leituras-base da Visão Geral (clientes, contratos, reuniões), compartilhadas pelas funções que

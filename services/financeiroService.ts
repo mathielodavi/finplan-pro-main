@@ -1,5 +1,6 @@
 import { supabase } from './supabaseClient';
 import { toLocalDateString } from '../utils/formatadores';
+import { buscarTodos } from './paginacao';
 
 export interface Parcela {
   id: string;
@@ -23,48 +24,25 @@ export interface Parcela {
 }
 
 export const financeiroService = {
-  async listarRecebiveis(mes: number, ano: number, apenasAbertos: boolean = false, status?: string, tipo?: string) {
-    const dataRef = new Date(ano, mes, 0, 23, 59, 59).toISOString();
-    const inicioMes = new Date(ano, mes - 1, 1).toISOString();
-
-    let query = supabase
+  /**
+   * Parcelas do fluxo anual da Conciliação: vencimento no ano, pendentes de anos anteriores (saldo
+   * do período anterior) e pagas no ano com vencimento fora dele (visão Caixa).
+   */
+  async listarFluxoAno(ano: number): Promise<Parcela[]> {
+    const inicio = `${ano}-01-01`;
+    const fim = `${ano}-12-31`;
+    const fimPagamento = `${ano + 1}-01-01`;
+    return buscarTodos<Parcela>(() => supabase
       .from('financeiro_parcelas')
-      .select(`
-        *,
-        clientes (nome),
-        contratos (descricao, tipo, repasse_percentual, prazo_recebimento_dias)
-      `)
-      // 'pausado' = parcela congelada por inadimplência; sai do radar de recebíveis até regularizar.
-      .not('status', 'in', '("cancelado","pausado")');
-
-    if (status === 'pendente') {
-      query = query.in('status', ['pendente', 'atrasado']);
-    } else if (status === 'pago') {
-      query = query.eq('status', 'pago');
-    }
-
-    if (tipo && tipo !== 'todos') {
-      query = query.eq('contratos.tipo', tipo);
-    }
-
-    if (apenasAbertos) {
-      query = query.lte('data_vencimento', dataRef);
-    } else {
-      query = query
-        .gte('data_vencimento', inicioMes)
-        .lte('data_vencimento', dataRef);
-    }
-
-    const { data, error } = await query.order('data_vencimento', { ascending: true });
-
-    if (error) throw error;
-
-    let result = data as unknown as Parcela[];
-    if (tipo && tipo !== 'todos') {
-      result = result.filter(p => p.contratos?.tipo === tipo);
-    }
-
-    return result;
+      .select('*, clientes (nome), contratos (descricao, tipo, repasse_percentual, prazo_recebimento_dias)')
+      .not('status', 'in', '("cancelado","pausado")')
+      .or([
+        `and(data_vencimento.gte.${inicio},data_vencimento.lte.${fim})`,
+        `and(status.in.(pendente,atrasado),data_vencimento.lt.${inicio})`,
+        `and(status.eq.pago,data_pagamento.gte.${inicio},data_pagamento.lt.${fimPagamento})`,
+      ].join(','))
+      .order('data_vencimento', { ascending: true })
+      .order('id'));
   },
 
   async obterParcelasPorContrato(contratoId: string) {
@@ -268,25 +246,5 @@ export const financeiroService = {
         })
         .eq('id', contrato.id);
     }
-  },
-
-  async getResumoMes(mes: number, ano: number) {
-    const dataRef = new Date(ano, mes, 0, 23, 59, 59).toISOString();
-    const inicioMes = new Date(ano, mes - 1, 1).toISOString();
-
-    const { data: parcelas, error } = await supabase
-      .from('financeiro_parcelas')
-      .select('*, contratos(repasse_percentual)')
-      .gte('data_vencimento', inicioMes)
-      .lte('data_vencimento', dataRef)
-      .not('status', 'in', '("cancelado","pausado")');
-
-    if (error) throw error;
-
-    return {
-      previsto: (parcelas || []).reduce((acc, p) => acc + (p.valor_previsto * ((p.contratos?.repasse_percentual || 100) / 100)), 0),
-      realizado: (parcelas || []).reduce((acc, p) => acc + ((p.valor_pago || 0) * ((p.contratos?.repasse_percentual || 100) / 100)), 0),
-      countAtrasado: (parcelas || []).filter(p => p.status === 'atrasado').length
-    };
   }
 };
