@@ -1,6 +1,7 @@
 import { supabase } from './supabaseClient';
 import { toLocalDateString } from '../utils/formatadores';
 import { buscarTodos } from './paginacao';
+import { ehAdvisor } from '../utils/padroesPlanejamento';
 
 export interface Parcela {
   id: string;
@@ -134,7 +135,16 @@ export const financeiroService = {
       .eq('id', contratoId)
       .single();
 
-    if (!contrato || contrato.status !== 'ativo' || contrato.tipo !== 'extra' || !contrato.padrao_id) return;
+    if (!contrato || contrato.status !== 'ativo' || !contrato.padrao_id) return;
+    if (contrato.tipo === 'planejamento') {
+      // Advisor: renovação mensal, mantém 24 meses de recebíveis à frente.
+      if (ehAdvisor(contrato)) {
+        const { sincronizarAdvisor } = await import('./contratoService');
+        await sincronizarAdvisor(contrato.cliente_id, { apenasAcrescentar: true });
+      }
+      return;
+    }
+    if (contrato.tipo !== 'extra') return;
 
     // Busca se o padrão é recorrente. Se for temporário, não estendemos parcelas.
     const { data: padrao } = await supabase

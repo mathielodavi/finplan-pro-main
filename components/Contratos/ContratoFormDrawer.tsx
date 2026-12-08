@@ -1,6 +1,10 @@
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { Cliente } from '../../services/clienteService';
-import { criarContrato, atualizarContrato } from '../../services/contratoService';
+import { criarContrato, atualizarContrato, obterContratosPorCliente } from '../../services/contratoService';
+import { investimentoService } from '../../services/investimentoService';
+import { ID_PADRAO_ADVISOR, ehAdvisor } from '../../utils/padroesPlanejamento';
+import { MEIOS_PAGAMENTO, MeioPagamento, REPASSE_ADVISOR, competenciasAdvisor, fimDoPlanejamento, mesesAteRecebimento } from '../../utils/advisor';
+import InputPercentual from '../UI/InputPercentual';
 import { configService } from '../../services/configuracoesService';
 import { formatarMoeda, formatarData, toLocalDateString } from '../../utils/formatadores';
 import SidePanel from '../UI/SidePanel';
@@ -34,7 +38,11 @@ const defaultForm = () => ({
   status: 'ativo' as any,
   data_cancelamento: '',
   herdado: false,
-  data_heranca: ''
+  data_heranca: '',
+  // Advisor
+  meio_pagamento: 'debito' as MeioPagamento,
+  valor_minimo: 0,
+  percentual_patrimonio: 0
 });
 
 /**
@@ -49,6 +57,20 @@ const ContratoFormDrawer: React.FC<ContratoFormDrawerProps> = ({ open, onClose, 
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [saveSuccess, setSaveSuccess] = useState(false);
   const [formContrato, setFormContrato] = useState(defaultForm());
+  // Para o Advisor: outros planejamentos do cliente (cobertura) e patrimônio atual (referência do %).
+  const [contratosCliente, setContratosCliente] = useState<any[]>([]);
+  const [patrimonio, setPatrimonio] = useState(0);
+  const advisor = formContrato.categoria === 'planejamento' && formContrato.padrao_id === ID_PADRAO_ADVISOR;
+
+  useEffect(() => {
+    if (!open || !advisor || !cliente.id) return;
+    Promise.all([obterContratosPorCliente(cliente.id), investimentoService.getAtivos(cliente.id)])
+      .then(([contratos, ativos]) => {
+        setContratosCliente(contratos || []);
+        setPatrimonio((ativos || []).reduce((acc: number, a: any) => acc + (Number(a.valor_atual) || 0), 0));
+      })
+      .catch(err => console.error('Erro ao carregar dados do Advisor:', err));
+  }, [open, advisor, cliente.id]);
 
   // Carrega padrões uma vez (necessários para derivar ticket na edição de extras).
   useEffect(() => {
@@ -89,7 +111,10 @@ const ContratoFormDrawer: React.FC<ContratoFormDrawerProps> = ({ open, onClose, 
         prazo_meses: c.prazo_meses, prazo_recebimento_dias: c.prazo_recebimento_dias || 30,
         repasse_percentual: c.repasse_percentual || 100, data_inicio: c.data_inicio,
         descricao: c.descricao, status: c.status, data_cancelamento: c.data_fim || '',
-        herdado: !!c.data_heranca, data_heranca: c.data_heranca || ''
+        herdado: !!c.data_heranca, data_heranca: c.data_heranca || '',
+        meio_pagamento: c.meio_pagamento || 'debito',
+        valor_minimo: Number(c.valor_minimo) || 0,
+        percentual_patrimonio: Number(c.percentual_patrimonio) || 0
       });
       setStep(2);
     } else {
@@ -102,6 +127,20 @@ const ContratoFormDrawer: React.FC<ContratoFormDrawerProps> = ({ open, onClose, 
     if (!padraoId) return;
     const lista = categoria === 'planejamento' ? padroesPlanejamento : padroesExtras;
     const p = lista.find(item => item.id === padraoId);
+    if (p && categoria === 'planejamento' && p.id === ID_PADRAO_ADVISOR) {
+      setFormContrato(prev => ({
+        ...prev,
+        padrao_id: padraoId,
+        forma_pagamento: 'parcelado',
+        herdado: false,
+        data_heranca: '',
+        prazo_meses: 0,
+        prazo_recebimento_dias: mesesAteRecebimento(prev.meio_pagamento) * 30,
+        repasse_percentual: REPASSE_ADVISOR,
+        descricao: p.nome
+      }));
+      return;
+    }
     if (p) {
       const temIlimitado = p.fases?.some((f: any) => f.mes_fim === null);
       let duracaoTotal = temIlimitado ? 24 : (p.prazo_meses || 12);
@@ -133,8 +172,37 @@ const ContratoFormDrawer: React.FC<ContratoFormDrawerProps> = ({ open, onClose, 
     formContrato.data_heranca > hojeIso
   );
 
+  // Advisor: competências fora da vigência de outros planejamentos do cliente, a partir da data-base.
+  const competenciasPrevia = useMemo(() => {
+    if (!advisor) return [];
+    const coberturas = contratosCliente
+      .filter(c => c.tipo === 'planejamento' && !ehAdvisor(c) && c.id !== formContrato.id && c.data_inicio)
+      .map(c => ({ inicio: c.data_inicio, fim: fimDoPlanejamento(c) }));
+    return competenciasAdvisor({
+      dataInicio: formContrato.data_inicio,
+      dataFim: formContrato.status === 'cancelado' ? formContrato.data_cancelamento : null,
+      meio: formContrato.meio_pagamento,
+      coberturas,
+      hoje: hojeIso,
+    });
+  }, [advisor, contratosCliente, formContrato]);
+  const inicioConciliacaoAdvisor = competenciasPrevia[0]?.competencia;
+  const advisorAguardaPlanejamento = advisor && !!inicioConciliacaoAdvisor
+    && inicioConciliacaoAdvisor.slice(0, 7) > formContrato.data_inicio.slice(0, 7);
+
   const fluxoProjetado = useMemo(() => {
     const parcelas = [];
+    if (advisor) {
+      return competenciasPrevia.slice(0, 12).map((c, i) => ({
+        num: i + 1,
+        tipo: 'PARCELA',
+        vencimento: c.vencimento,
+        valorBruto: formContrato.valor_minimo,
+        valorLiquido: formContrato.valor_minimo * (REPASSE_ADVISOR / 100),
+        repasseLabel: `COMPETÊNCIA ${c.competencia.slice(5, 7)}/${c.competencia.slice(0, 4)} → NET ${REPASSE_ADVISOR}%`,
+        ordemSort: i + 1,
+      }));
+    }
     const [year, month, day] = formContrato.data_inicio.split('-').map(Number);
     const baseDate = new Date(year, month - 1, day, 12, 0, 0);
     const netTransfer = formContrato.repasse_percentual / 100;
@@ -213,7 +281,7 @@ const ContratoFormDrawer: React.FC<ContratoFormDrawerProps> = ({ open, onClose, 
       });
     }
     return parcelas;
-  }, [formContrato, padroesExtras, heranca]);
+  }, [formContrato, padroesExtras, heranca, advisor, competenciasPrevia]);
 
   // Expectativa líquida = só o que o planejador atual recebe (exclui parcelas do dono anterior).
   // O valor bruto do contrato continua sendo o acordo inteiro.
@@ -229,6 +297,26 @@ const ContratoFormDrawer: React.FC<ContratoFormDrawerProps> = ({ open, onClose, 
         const dtInicio = new Date(y, m - 1, d);
         dtInicio.setMonth(dtInicio.getMonth() + parseInt(formContrato.prazo_meses.toString()));
         dataFim = dtInicio.toISOString().split('T')[0];
+      }
+
+      if (advisor) {
+        const payloadAdvisor = {
+          cliente_id: cliente.id!, tipo: 'planejamento' as const, valor: formContrato.valor_minimo,
+          repasse_percentual: REPASSE_ADVISOR, forma_pagamento: 'parcelado' as const,
+          prazo_meses: null, prazo_recebimento_dias: mesesAteRecebimento(formContrato.meio_pagamento) * 30,
+          descricao: formContrato.descricao, data_inicio: formContrato.data_inicio,
+          status: formContrato.status,
+          data_fim: formContrato.status === 'cancelado' ? formContrato.data_cancelamento : null,
+          padrao_id: ID_PADRAO_ADVISOR, data_heranca: null,
+          valor_minimo: formContrato.valor_minimo,
+          percentual_patrimonio: formContrato.percentual_patrimonio,
+          meio_pagamento: formContrato.meio_pagamento,
+        };
+        if (formContrato.id) await atualizarContrato(formContrato.id, payloadAdvisor);
+        else await criarContrato(payloadAdvisor);
+        setSaveSuccess(true);
+        setTimeout(() => { onClose(); onSaved(); }, 1500);
+        return;
       }
 
       const payload = {
@@ -381,7 +469,7 @@ const ContratoFormDrawer: React.FC<ContratoFormDrawerProps> = ({ open, onClose, 
                       <input type="date" required value={formContrato.data_inicio} onChange={e => setFormContrato({ ...formContrato, data_inicio: e.target.value })} className={`${inputStyle} pl-9`} />
                     </div>
                   </div>
-                  {formContrato.categoria === 'planejamento' && (
+                  {formContrato.categoria === 'planejamento' && !advisor && (
                     <div className="sm:col-span-2 bg-surface-2 p-3 rounded-lg border border-subtle space-y-3">
                       <label className="flex items-center gap-2.5 cursor-pointer">
                         <input
@@ -420,6 +508,65 @@ const ContratoFormDrawer: React.FC<ContratoFormDrawerProps> = ({ open, onClose, 
                       )}
                     </div>
                   )}
+                  {advisor ? (
+                    <>
+                      <div>
+                        <label className={labelStyle}>Meio de pagamento</label>
+                        <div className="flex bg-surface-2 p-1 rounded-lg h-9 border border-subtle">
+                          {MEIOS_PAGAMENTO.map(m => (
+                            <button
+                              key={m.id}
+                              type="button"
+                              onClick={() => setFormContrato({ ...formContrato, meio_pagamento: m.id, prazo_recebimento_dias: mesesAteRecebimento(m.id) * 30 })}
+                              className={`flex-1 text-[12px] font-semibold rounded-md transition-all ${formContrato.meio_pagamento === m.id ? 'bg-surface text-[color:var(--primary)] shadow-sm' : 'text-faint hover:text-muted'}`}
+                            >
+                              {m.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div>
+                        <label className={labelStyle}>Valor mínimo mensal <span className="text-faint font-normal">(conciliado)</span></label>
+                        <CampoMoeda
+                          value={formContrato.valor_minimo}
+                          onChange={n => setFormContrato({ ...formContrato, valor_minimo: Math.round(n * 100) / 100 })}
+                          className={inputStyle}
+                          required
+                        />
+                      </div>
+                      <div>
+                        <InputPercentual
+                          label="% sobre o patrimônio sob gestão (controle)"
+                          value={formContrato.percentual_patrimonio}
+                          onChange={v => setFormContrato({ ...formContrato, percentual_patrimonio: v || 0 })}
+                          casas={2}
+                        />
+                        {patrimonio > 0 && formContrato.percentual_patrimonio > 0 && (
+                          <p className="text-[11px] text-faint mt-1.5">
+                            Sobre {formatarMoeda(patrimonio)} sob gestão: {formatarMoeda(patrimonio * formContrato.percentual_patrimonio / 100)} por ano, {formatarMoeda(patrimonio * formContrato.percentual_patrimonio / 100 / 12)} por mês.
+                          </p>
+                        )}
+                      </div>
+                      <div>
+                        <label className={labelStyle}>Renovação</label>
+                        <input type="text" readOnly value="Mensal, até o cancelamento" className={`${inputStyle} bg-surface-2 text-muted cursor-not-allowed`} />
+                      </div>
+                      <div>
+                        <label className={labelStyle}>Repasse líquido <span className="text-faint font-normal">(do padrão)</span></label>
+                        <input type="text" readOnly value={`${REPASSE_ADVISOR}%`} className={`${inputStyle} bg-surface-2 text-muted cursor-not-allowed`} />
+                      </div>
+                      <div>
+                        <label className={labelStyle}>Recebimento <span className="text-faint font-normal">(do padrão)</span></label>
+                        <input type="text" readOnly value={`M+${mesesAteRecebimento(formContrato.meio_pagamento)} · 11º dia útil`} className={`${inputStyle} bg-surface-2 text-muted cursor-not-allowed`} />
+                      </div>
+                      {advisorAguardaPlanejamento && (
+                        <p className="sm:col-span-2 text-[11px] font-medium text-[color:var(--warning)] bg-surface-2 border border-subtle rounded-lg p-3">
+                          O cliente tem outro contrato de planejamento vigente. Enquanto ele durar, só ele é conciliado: a conciliação do Advisor começa na competência {inicioConciliacaoAdvisor!.slice(5, 7)}/{inicioConciliacaoAdvisor!.slice(0, 4)}.
+                        </p>
+                      )}
+                    </>
+                  ) : (
+                  <>
                   <div>
                     <label className={labelStyle}>Forma de Pagamento</label>
                     <div className="flex bg-surface-2 p-1 rounded-lg h-9 border border-subtle">
@@ -467,15 +614,17 @@ const ContratoFormDrawer: React.FC<ContratoFormDrawerProps> = ({ open, onClose, 
                       </div>
                     </>
                   )}
+                  </>
+                  )}
                 </div>
                 <div className="bg-surface-2 border border-subtle rounded-xl p-4 flex justify-between items-center">
                   <div>
-                    <span className="text-[11px] text-faint">Expectativa líquida total</span>
-                    <p className="text-[18px] font-bold text-[color:var(--primary)] leading-tight mt-0.5">{formatarMoeda(receitaLiquidaTotal)}</p>
+                    <span className="text-[11px] text-faint">{advisor ? 'Líquido mensal' : 'Expectativa líquida total'}</span>
+                    <p className="text-[18px] font-bold text-[color:var(--primary)] leading-tight mt-0.5">{formatarMoeda(advisor ? formContrato.valor_minimo * REPASSE_ADVISOR / 100 : receitaLiquidaTotal)}</p>
                   </div>
                   <div className="text-right">
                     <span className="text-[11px] text-faint">Duração do fluxo</span>
-                    <p className="text-[14px] font-semibold text-main leading-tight mt-0.5">{formContrato.forma_pagamento === 'vista' ? 'Único' : `${formContrato.prazo_meses} meses`}</p>
+                    <p className="text-[14px] font-semibold text-main leading-tight mt-0.5">{advisor ? 'Mensal, sem prazo' : formContrato.forma_pagamento === 'vista' ? 'Único' : `${formContrato.prazo_meses} meses`}</p>
                   </div>
                 </div>
                 <div className="flex gap-2">
@@ -486,7 +635,7 @@ const ContratoFormDrawer: React.FC<ContratoFormDrawerProps> = ({ open, onClose, 
                   )}
                   <button
                     onClick={() => setStep(3)}
-                    disabled={!formContrato.padrao_id || formContrato.ticket_mensal <= 0 || herancaInvalida}
+                    disabled={!formContrato.padrao_id || (advisor ? formContrato.valor_minimo <= 0 : formContrato.ticket_mensal <= 0) || herancaInvalida}
                     className="flex-1 h-9 rounded-lg text-[#0b0e14] font-semibold text-[12px] transition-all flex items-center justify-center gap-2 disabled:opacity-40 disabled:cursor-not-allowed"
                     style={{ backgroundColor: 'var(--primary)' }}
                   >
@@ -500,14 +649,14 @@ const ContratoFormDrawer: React.FC<ContratoFormDrawerProps> = ({ open, onClose, 
               <div className="space-y-6 animate-slide-up">
                 <div className="bg-surface-2 p-4 rounded-xl border border-subtle grid grid-cols-2 sm:grid-cols-4 gap-4">
                   <div><p className="text-[11px] text-faint mb-1">Categoria</p><p className="text-[13px] font-semibold text-main capitalize">{formContrato.categoria}</p></div>
-                  <div><p className="text-[11px] text-faint mb-1">Vigência</p><p className="text-[13px] font-semibold text-main">{formContrato.prazo_meses} meses</p></div>
+                  <div><p className="text-[11px] text-faint mb-1">Vigência</p><p className="text-[13px] font-semibold text-main">{advisor ? 'Mensal' : `${formContrato.prazo_meses} meses`}</p></div>
                   <div><p className="text-[11px] text-faint mb-1">Repasse líquido</p><Badge variant="success" size="sm">{formContrato.repasse_percentual}%</Badge></div>
-                  <div><p className="text-[11px] text-faint mb-1">Ticket bruto</p><p className="text-[13px] font-semibold text-main">{formatarMoeda(formContrato.ticket_mensal)}</p></div>
+                  <div><p className="text-[11px] text-faint mb-1">{advisor ? 'Valor mínimo' : 'Ticket bruto'}</p><p className="text-[13px] font-semibold text-main">{formatarMoeda(advisor ? formContrato.valor_minimo : formContrato.ticket_mensal)}</p></div>
                 </div>
                 <div className="space-y-3">
                   <div className="flex items-center gap-2">
                     <Clock size={14} className="text-[color:var(--primary)]" />
-                    <h4 className="text-[11px] font-semibold text-faint uppercase tracking-wider">Escalonamento de recebíveis (D+{formContrato.prazo_recebimento_dias})</h4>
+                    <h4 className="text-[11px] font-semibold text-faint uppercase tracking-wider">{advisor ? `Próximos recebíveis (M+${mesesAteRecebimento(formContrato.meio_pagamento)}, 11º dia útil)` : `Escalonamento de recebíveis (D+${formContrato.prazo_recebimento_dias})`}</h4>
                   </div>
                   <div className="bg-surface border border-subtle rounded-xl overflow-hidden max-h-72 overflow-y-auto custom-scrollbar">
                     {/* overflow-x-auto isolado do scroll vertical acima: overflow-x:auto não define
