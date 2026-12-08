@@ -214,7 +214,8 @@ export const verificarExpiracaoContratos = async () => {
           .eq('cliente_id', clienteId)
           .eq('tipo', 'planejamento')
           .in('status', ['ativo'])
-          .gte('data_fim', hojeStr)
+          // data_fim nula = Advisor, que segue ativo até ser cancelado.
+          .or(`data_fim.gte.${hojeStr},data_fim.is.null`)
           .limit(1);
 
         if (!contratosFuturos || contratosFuturos.length === 0) {

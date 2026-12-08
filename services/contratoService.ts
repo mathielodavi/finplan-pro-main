@@ -4,6 +4,8 @@ import { Contrato, TipoEncerramento } from '../types/contrato';
 import { toLocalDateString } from '../utils/formatadores';
 import { financeiroService } from './financeiroService';
 import { parcelaDoHerdeiro } from '../utils/contratoHeranca';
+import { ehAdvisor } from '../utils/padroesPlanejamento';
+import { competenciasAdvisor, fimDoPlanejamento } from '../utils/advisor';
 
 /** Fim natural do contrato = data_inicio + prazo_meses. */
 const fimNatural = (dataInicio: string, prazoMeses: number): Date => {
@@ -28,6 +30,8 @@ const fimEfetivo = (c: Partial<Contrato>): Date => {
  * - concluído, ou cancelado já no/após o fim natural → 'nao_renovacao'
  */
 const classificarEncerramento = (c: Partial<Contrato>): TipoEncerramento => {
+  // Advisor renova todo mês: encerrar é sempre deixar de renovar.
+  if (ehAdvisor(c)) return 'nao_renovacao';
   if (c.status === 'cancelado') {
     const efetivo = c.data_fim
       ? fimEfetivo(c)
@@ -64,8 +68,88 @@ const detectarResgate = async (clienteId: string, dataInicio: string): Promise<b
   return anteriores.some((c: any) => fimEfetivo(c) < umMesAntes);
 };
 
+/**
+ * Recebíveis dos contratos Advisor do cliente. Mantém as parcelas pagas, refaz as demais e só gera
+ * competências em que nenhum outro contrato de planejamento do cliente estava vigente: o Advisor
+ * passa a ser conciliado quando o planejamento termina. Chamada sempre que um contrato de
+ * planejamento do cliente muda, porque isso altera a cobertura.
+ */
+export const sincronizarAdvisor = async (clienteId: string, opcoes: { apenasAcrescentar?: boolean } = {}) => {
+  const { data: contratos, error } = await supabase
+    .from('contratos')
+    .select('id, cliente_id, padrao_id, status, data_inicio, data_fim, prazo_meses, valor_minimo, meio_pagamento')
+    .eq('cliente_id', clienteId)
+    .eq('tipo', 'planejamento');
+  if (error) throw error;
+
+  const advisors = (contratos || []).filter(ehAdvisor);
+  if (advisors.length === 0) return;
+
+  const coberturas = (contratos || [])
+    .filter(c => !ehAdvisor(c) && c.data_inicio)
+    .map(c => ({ inicio: c.data_inicio, fim: fimDoPlanejamento(c) }));
+  const hoje = toLocalDateString(new Date());
+
+  for (const advisor of advisors) {
+    const { data: parcelas, error: errParcelas } = await supabase
+      .from('financeiro_parcelas')
+      .select('id, status, data_vencimento')
+      .eq('contrato_id', advisor.id);
+    if (errParcelas) throw errParcelas;
+
+    // Na baixa de parcela só completa o horizonte: apagar pendentes no meio de uma baixa em lote
+    // removeria parcelas que ainda vão ser baixadas.
+    const naoPagas = opcoes.apenasAcrescentar ? [] : (parcelas || []).filter(p => p.status !== 'pago').map(p => p.id);
+    if (naoPagas.length > 0) {
+      const { error: errDel } = await supabase.from('financeiro_parcelas').delete().in('id', naoPagas);
+      if (errDel) throw errDel;
+    }
+
+    const vencimentosPagos = new Set((parcelas || [])
+      .filter(p => p.status === 'pago' || opcoes.apenasAcrescentar)
+      .map(p => p.data_vencimento));
+    const encerrado = advisor.status === 'cancelado' || advisor.status === 'concluido';
+    const competencias = competenciasAdvisor({
+      dataInicio: advisor.data_inicio,
+      dataFim: encerrado ? (advisor.data_fim || hoje) : null,
+      meio: advisor.meio_pagamento,
+      coberturas,
+      hoje,
+    });
+
+    const novas = competencias
+      .filter(c => !vencimentosPagos.has(c.vencimento))
+      .map(c => ({
+        contrato_id: advisor.id,
+        cliente_id: advisor.cliente_id,
+        valor_previsto: Number(advisor.valor_minimo) || 0,
+        data_vencimento: c.vencimento,
+        status: 'pendente',
+      }));
+    if (novas.length > 0) {
+      const { error: errIns } = await supabase.from('financeiro_parcelas').insert(novas);
+      if (errIns) throw errIns;
+    }
+  }
+};
+
+/** Mantém o cliente Ativo enquanto houver outro contrato de planejamento ativo (ex.: Advisor). */
+const temOutroPlanejamentoAtivo = async (clienteId: string, exceto: string) => {
+  const { data } = await supabase
+    .from('contratos')
+    .select('id')
+    .eq('cliente_id', clienteId)
+    .eq('tipo', 'planejamento')
+    .eq('status', 'ativo')
+    .neq('id', exceto)
+    .limit(1);
+  return !!data && data.length > 0;
+};
+
 const gerarParcelasFinanceiras = async (contrato: Contrato, valorRestante: number, numPagas: number = 0) => {
   if (contrato.status === 'cancelado') return;
+  // Advisor não tem cronograma fixo: os recebíveis vêm de sincronizarAdvisor.
+  if (ehAdvisor(contrato)) return;
 
   let padraoExtra = null;
   if (contrato.tipo === 'extra' && contrato.padrao_id) {
@@ -113,7 +197,7 @@ const gerarParcelasFinanceiras = async (contrato: Contrato, valorRestante: numbe
     }
 
     // 2. Processar Parcelas Mensais
-    const numParcelasTotal = (padraoExtra.recorrente && isIlimitado) ? 24 : contrato.prazo_meses;
+    const numParcelasTotal = (padraoExtra.recorrente && isIlimitado) ? 24 : (contrato.prazo_meses || 0);
     const fases = [...(padraoExtra.fases || [])].sort((a, b) => a.ordem - b.ordem);
 
     let mesGlobal = 0;
@@ -141,7 +225,7 @@ const gerarParcelasFinanceiras = async (contrato: Contrato, valorRestante: numbe
     });
   } else {
     // Lógica padrão para Planejamento
-    const numParcelasTotal = contrato.forma_pagamento === 'vista' ? 1 : contrato.prazo_meses;
+    const numParcelasTotal = contrato.forma_pagamento === 'vista' ? 1 : (contrato.prazo_meses || 0);
     const herdado = contrato.tipo === 'planejamento' && !!contrato.data_heranca;
     // Herdado: mesmo faseamento e valor por parcela do acordo original; só as parcelas com
     // competência a partir da herança são do planejador atual (as pagas estão entre elas).
@@ -216,9 +300,10 @@ export const criarContrato = async (contrato: Partial<Contrato>) => {
 
   // Atualização automática de status do cliente associado ao planejamento
   if (novoContrato.tipo === 'planejamento') {
+    await sincronizarAdvisor(novoContrato.cliente_id);
     if (novoContrato.status === 'ativo') {
       await supabase.from('clientes').update({ status: 'Ativo' }).eq('id', novoContrato.cliente_id);
-    } else if (novoContrato.status === 'cancelado') {
+    } else if (novoContrato.status === 'cancelado' && !(await temOutroPlanejamentoAtivo(novoContrato.cliente_id, novoContrato.id))) {
       await supabase.from('clientes').update({ status: 'Inativo' }).eq('id', novoContrato.cliente_id);
     }
   }
@@ -257,7 +342,9 @@ export const atualizarContrato = async (id: string, dados: Partial<Contrato>) =>
 
   const contratoAtualizado = data as Contrato;
 
-  if (contratoAtualizado.status === 'cancelado') {
+  if (ehAdvisor(contratoAtualizado)) {
+    // Recebíveis do Advisor são refeitos por sincronizarAdvisor, logo abaixo.
+  } else if (contratoAtualizado.status === 'cancelado') {
     const dataRefCancelamento = contratoAtualizado.data_fim || new Date().toISOString().split('T')[0];
     await financeiroService.cancelarParcelasFuturas(
       contratoAtualizado.id,
@@ -279,9 +366,11 @@ export const atualizarContrato = async (id: string, dados: Partial<Contrato>) =>
 
   // Atualização automática de status do cliente associado ao planejamento
   if (contratoAtualizado.tipo === 'planejamento') {
+    await sincronizarAdvisor(contratoAtualizado.cliente_id);
     if (contratoAtualizado.status === 'ativo') {
       await supabase.from('clientes').update({ status: 'Ativo' }).eq('id', contratoAtualizado.cliente_id);
-    } else if (contratoAtualizado.status === 'cancelado' || contratoAtualizado.status === 'concluido') {
+    } else if ((contratoAtualizado.status === 'cancelado' || contratoAtualizado.status === 'concluido')
+      && !(await temOutroPlanejamentoAtivo(contratoAtualizado.cliente_id, contratoAtualizado.id))) {
       // Considerando que concluído sem renovação também deixa o cliente inativo
       // A verificação diária também cuidará de status ativo/inativo pela data fim
       await supabase.from('clientes').update({ status: 'Inativo' }).eq('id', contratoAtualizado.cliente_id);
@@ -312,6 +401,7 @@ export const encerrarContratoPlanejamento = async (id: string, tipoEncerramento:
 
   const contrato = data as Contrato;
   if (contrato.tipo === 'planejamento') {
+    await sincronizarAdvisor(contrato.cliente_id);
     // Só inativa o cliente se não houver outro contrato de planejamento ativo
     // (ex.: no fluxo de renovação, o novo contrato já está ativo neste ponto).
     const { data: outrosAtivos } = await supabase
@@ -330,6 +420,9 @@ export const encerrarContratoPlanejamento = async (id: string, tipoEncerramento:
 };
 
 export const deletarContrato = async (id: string) => {
+  const { data: contrato } = await supabase.from('contratos').select('cliente_id, tipo').eq('id', id).maybeSingle();
   const { error } = await supabase.from('contratos').delete().eq('id', id);
   if (error) throw error;
+  // Sem este planejamento, a cobertura muda e um Advisor do cliente pode passar a ser conciliado.
+  if (contrato?.tipo === 'planejamento') await sincronizarAdvisor(contrato.cliente_id);
 };

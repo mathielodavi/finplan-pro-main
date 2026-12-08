@@ -4,14 +4,14 @@ import { formatarMoeda } from '../../utils/formatadores';
 import SidePanel from '../UI/SidePanel';
 import Button from '../UI/Button';
 import Badge from '../UI/Badge';
-import InputMoeda from '../UI/InputMoeda';
 import InputPercentual from '../UI/InputPercentual';
 import Tabs from '../UI/Tabs';
 import Confirmacao from '../Confirmacao';
 import { toast } from '../../utils/toast';
+import { ID_PADRAO_ADVISOR } from '../../utils/padroesPlanejamento';
 import { Edit3, Trash2, Plus, FileText, Calendar, Clock, Zap, ShieldCheck, Info, RotateCcw } from 'lucide-react';
 
-// Estilo compartilhado entre FormPlanejamento e FormExtra (campos sem InputMoeda/Percentual, ex: texto/select/dias).
+// Estilo dos campos do FormExtra sem InputPercentual (texto, select, dias).
 const campoInputStyle = "w-full px-3 h-9 bg-surface-2 rounded-[8px] border border-subtle font-bold outline-none focus:ring-2 focus:ring-primary/10 focus:border-primary transition-all text-[12px]";
 const campoLabelStyle = "block text-[10px] font-bold text-faint uppercase tracking-wider mb-1.5";
 
@@ -42,8 +42,7 @@ const ContratosConfig: React.FC = () => {
     if (!deleteTarget) return;
     setIsDeleting(true);
     try {
-      if (subTab === 'planejamento') await configService.deletePlanejamento(deleteTarget.id);
-      else await configService.deleteExtra(deleteTarget.id);
+      await configService.deleteExtra(deleteTarget.id);
       await loadData();
       setDeleteTarget(null);
     } catch (err) {
@@ -68,15 +67,17 @@ const ContratosConfig: React.FC = () => {
       <div className="flex flex-col md:flex-row justify-between items-start md:items-center gap-4">
          <div>
             <h3 className="text-[16px] font-bold text-main tracking-tight leading-none">Modelos de {subTab}</h3>
-            <p className="text-faint text-[10px] font-bold uppercase tracking-wider mt-1">Padronize prazos e regras de faturamento</p>
+            <p className="text-faint text-[10px] font-bold uppercase tracking-wider mt-1">
+              {subTab === 'planejamento' ? 'Padrões fixos do sistema' : 'Padronize prazos e regras de faturamento'}
+            </p>
          </div>
-         <Button
+         {subTab === 'extra' && <Button
           onClick={() => { setEditingItem(null); setPanelOpen(true); }}
           leftIcon={<Plus size={14} />}
           className="text-[10px] uppercase tracking-wider px-4 h-9 font-bold"
          >
            Novo Padrão
-         </Button>
+         </Button>}
       </div>
 
       <div className="bg-surface rounded-xl border border-subtle overflow-hidden">
@@ -114,7 +115,9 @@ const ContratosConfig: React.FC = () => {
                       <div className="flex flex-wrap gap-1.5">
                          {subTab === 'planejamento' ? (
                            <>
-                             <Badge variant="neutral" size="sm">Ciclo: {item.prazo_meses || 'Indet.'} m</Badge>
+                             <Badge variant="neutral" size="sm">{item.prazo_meses ? `Ciclo: ${item.prazo_meses} m` : 'Renovação mensal'}</Badge>
+                             <Badge variant="success" size="sm">Repasse {String(item.percentual_repasse).replace('.', ',')}%</Badge>
+                             {item.id === ID_PADRAO_ADVISOR && <Badge variant="info" size="sm">Valor mínimo + % do patrimônio</Badge>}
                              {item.valor_fixo && <Badge variant="success" size="sm">Fixo: {formatarMoeda(item.valor)}</Badge>}
                            </>
                          ) : (
@@ -127,13 +130,15 @@ const ContratosConfig: React.FC = () => {
                       </div>
                    </td>
                    <td className="px-5 py-3">
-                      <Badge variant="neutral" size="sm">D+{item.prazo_recebimento_medio_dias || item.prazo_recebimento_parcelado_dias}d</Badge>
+                      {item.id === ID_PADRAO_ADVISOR
+                        ? <Badge variant="neutral" size="sm">M+2 débito/boleto · M+3 cartão · 11º dia útil</Badge>
+                        : <Badge variant="neutral" size="sm">D+{item.prazo_recebimento_medio_dias || item.prazo_recebimento_parcelado_dias}d</Badge>}
                    </td>
                    <td className="px-5 py-3 text-right">
-                      <div className="flex gap-1 justify-end opacity-0 group-hover:opacity-100 transition-all">
+                      {subTab === 'extra' && <div className="flex gap-1 justify-end opacity-0 group-hover:opacity-100 transition-all">
                          <button onClick={() => { setEditingItem(item); setPanelOpen(true); }} className="p-2 text-faint hover:text-primary hover:bg-primary/10 rounded-[8px] transition-all"><Edit3 size={15} /></button>
                          <button onClick={() => setDeleteTarget(item)} className="p-2 text-faint hover:text-danger hover:bg-danger/10 rounded-[8px] transition-all"><Trash2 size={15} /></button>
-                      </div>
+                      </div>}
                    </td>
                 </tr>
               ))}
@@ -148,11 +153,7 @@ const ContratosConfig: React.FC = () => {
         title={`${editingItem ? 'Editar' : 'Novo'} Padrão de ${subTab}`}
         widthClass="max-w-2xl"
       >
-         {subTab === 'planejamento' ? (
-           <FormPlanejamento item={editingItem} onSave={() => { setPanelOpen(false); loadData(); }} onCancel={() => setPanelOpen(false)} />
-         ) : (
-           <FormExtra item={editingItem} onSave={() => { setPanelOpen(false); loadData(); }} onCancel={() => setPanelOpen(false)} />
-         )}
+         <FormExtra item={editingItem} onSave={() => { setPanelOpen(false); loadData(); }} onCancel={() => setPanelOpen(false)} />
       </SidePanel>
 
       <Confirmacao
@@ -164,80 +165,6 @@ const ContratosConfig: React.FC = () => {
         loading={isDeleting}
       />
     </div>
-  );
-};
-
-const FormPlanejamento = ({ item, onSave, onCancel }: any) => {
-  const [formData, setFormData] = useState(item || {
-    nome: '',
-    prazo_meses: 12,
-    valor_fixo: true,
-    valor: 0,
-    prazo_recebimento_vista_dias: 0,
-    prazo_recebimento_parcelado_dias: 30,
-    percentual_repasse: 100
-  });
-  const [loading, setLoading] = useState(false);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setLoading(true);
-    try {
-      await configService.savePlanejamento(formData);
-      onSave();
-    } finally {
-      setLoading(false);
-    }
-  };
-
-  return (
-    <form id="form-planejamento" onSubmit={handleSubmit} className="space-y-8">
-       <div>
-         <label className={campoLabelStyle}>Identificação do Plano</label>
-         <input type="text" required value={formData.nome} onChange={e => setFormData({...formData, nome: e.target.value})} className={campoInputStyle} placeholder="Ex: Consultoria Premium 2025" />
-       </div>
-
-       <div>
-         <label className={campoLabelStyle}>Duração Padrão (Meses)</label>
-         <div className="relative">
-           <Calendar size={16} className="absolute left-3 top-1/2 -translate-y-1/2 text-faint" />
-           <input type="number" required value={formData.prazo_meses} onChange={e => setFormData({...formData, prazo_meses: parseInt(e.target.value)})} className={`${campoInputStyle} pl-9`} />
-         </div>
-       </div>
-
-       <div className="p-5 bg-success/10 rounded-xl border border-subtle">
-          <label className="flex items-center gap-3 cursor-pointer group">
-             <input type="checkbox" checked={formData.valor_fixo} onChange={e => setFormData({...formData, valor_fixo: e.target.checked})} className="h-5 w-5 rounded border-subtle text-primary focus:ring-0" />
-             <span className="text-[11px] font-bold text-success uppercase tracking-widest">Contrato com Valor Fixo</span>
-          </label>
-          {formData.valor_fixo && (
-            <div className="mt-4 animate-slide-up">
-               <InputMoeda label="Valor Bruto Sugerido" value={formData.valor} onChange={valor => setFormData({...formData, valor})} />
-            </div>
-          )}
-       </div>
-
-       <div className="p-5 bg-surface-2/50 border border-subtle rounded-xl space-y-4">
-          <span className="text-[10px] font-bold text-faint uppercase tracking-wider block border-b border-subtle pb-2">Regras de Recebimento (D+x)</span>
-          <div className="grid grid-cols-2 gap-4">
-             <div>
-                <label className={campoLabelStyle}>À Vista (dias)</label>
-                <input type="number" value={formData.prazo_recebimento_vista_dias} onChange={e => setFormData({...formData, prazo_recebimento_vista_dias: parseInt(e.target.value)})} className={campoInputStyle} />
-             </div>
-             <div>
-                <label className={campoLabelStyle}>Parcelado (dias)</label>
-                <input type="number" value={formData.prazo_recebimento_parcelado_dias} onChange={e => setFormData({...formData, prazo_recebimento_parcelado_dias: parseInt(e.target.value)})} className={campoInputStyle} />
-             </div>
-          </div>
-       </div>
-
-       <InputPercentual label="% Repasse Líquido Consultor" value={formData.percentual_repasse} onChange={percentual_repasse => setFormData({...formData, percentual_repasse})} casas={1} />
-
-       <div className="flex gap-3 pt-6 border-t border-subtle">
-          <Button type="button" variant="ghost" onClick={onCancel} className="flex-1 h-9 text-[11px] font-semibold">Cancelar</Button>
-          <Button type="submit" isLoading={loading} className="flex-1 h-9 text-[11px] font-semibold">Confirmar Modelo</Button>
-       </div>
-    </form>
   );
 };
 

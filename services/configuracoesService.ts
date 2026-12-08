@@ -2,6 +2,7 @@
 import { supabase } from './supabaseClient';
 import { financeiroService } from './financeiroService';
 import { getTargetId } from '../utils/getTargetId';
+import { PADROES_PLANEJAMENTO, PadraoPlanejamento } from '../utils/padroesPlanejamento';
 
 export const configService = {
   // --- MEU PERFIL ---
@@ -24,33 +25,9 @@ export const configService = {
   },
 
   // --- CONTRATOS PLANEJAMENTO ---
-  async getPlanejamento() {
-    const targetId = await getTargetId();
-    const { data, error } = await supabase.from('padroes_contrato_planejamento').select('*').eq('empresa_id', targetId).order('nome');
-    if (error) throw error;
-    return data;
-  },
-
-  async savePlanejamento(item: any) {
-    const targetId = await getTargetId();
-    const { id, ...payload } = item;
-    const finalPayload = { ...payload, empresa_id: targetId };
-    const { data, error } = id
-      ? await supabase.from('padroes_contrato_planejamento').update(finalPayload).eq('id', id).select().single()
-      : await supabase.from('padroes_contrato_planejamento').insert([finalPayload]).select().single();
-
-    if (error) throw error;
-
-    if (id) {
-      await financeiroService.sincronizarContratosPorPadrao(id, data);
-    }
-
-    return data;
-  },
-
-  async deletePlanejamento(id: string) {
-    const { error } = await supabase.from('padroes_contrato_planejamento').delete().eq('id', id);
-    if (error) throw error;
+  // Padrões fixos no código (utils/padroesPlanejamento.ts); não são editáveis pela tela.
+  async getPlanejamento(): Promise<PadraoPlanejamento[]> {
+    return PADROES_PLANEJAMENTO;
   },
 
   // --- CONTRATOS EXTRAS ---
