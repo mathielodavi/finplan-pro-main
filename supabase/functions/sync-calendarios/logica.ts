@@ -24,6 +24,8 @@ export interface EventoIcs {
   /** Presente quando o VEVENT é uma exceção (ocorrência alterada) de uma série. */
   recurrenceId: number | null;
   cancelado: boolean;
+  /** CATEGORIES do evento (ex.: "Cliente" no Outlook). */
+  categorias: string[];
 }
 
 export interface EventoSemCliente {
@@ -31,6 +33,16 @@ export interface EventoSemCliente {
   titulo: string;
   motivo: string;
 }
+
+/** Evento que citou vários clientes: é de grupo e não vira reunião de nenhum. */
+export interface EventoDeGrupo {
+  data: string;
+  titulo: string;
+  clientes: number;
+}
+
+/** Quantos clientes um mesmo evento pode representar (casal cadastrado em fichas separadas). */
+export const MAX_CLIENTES_POR_EVENTO = 2;
 
 // ─── Utilidades de texto (equivalente a utils/formatadores.ts normalizarTexto) ─
 
@@ -141,7 +153,7 @@ export function parsearEventosIcs(icsTexto: string): EventoIcs[] {
       dentroDeEvento = true;
       atual = {
         uid: null, dtstart: null, summary: "", description: "", attendeeEmails: [], organizerEmail: null,
-        link: null, rrule: null, exdates: [], recurrenceId: null, cancelado: false,
+        link: null, rrule: null, exdates: [], recurrenceId: null, cancelado: false, categorias: [],
       };
       continue;
     }
@@ -189,6 +201,8 @@ export function parsearEventosIcs(icsTexto: string): EventoIcs[] {
     } else if (chave === "RECURRENCE-ID") {
       const d = parsearDataIcs(valor, chaveComParams);
       if (d) atual.recurrenceId = d.getTime();
+    } else if (chave === "CATEGORIES") {
+      atual.categorias.push(...desescaparIcsTexto(valor).split(",").map((c) => c.trim()).filter(Boolean));
     } else if (chave === "STATUS") {
       atual.cancelado = valor.trim().toUpperCase() === "CANCELLED";
     } else if (chave === "ATTENDEE" || chave === "ORGANIZER") {
@@ -340,6 +354,25 @@ export function eventosAPartirDe(eventos: EventoIcs[], desde: Date): EventoIcs[]
   return resultado;
 }
 
+// ─── Categoria e identidade da ocorrência ────────────────────────────────────
+
+/** O feed exporta categorias? Se sim, só eventos marcados como Cliente representam reuniões. */
+export function feedUsaCategorias(eventos: EventoIcs[]): boolean {
+  return eventos.some((e) => e.categorias.length > 0);
+}
+
+export function ehCategoriaCliente(e: EventoIcs): boolean {
+  return e.categorias.some((c) => ["cliente", "clientes"].includes(normalizarTexto(c)));
+}
+
+/**
+ * Chave da ocorrência gravada em reunioes.calendario_evento_uid: o UID sozinho se repete em todas as
+ * ocorrências e exceções de uma série.
+ */
+export function chaveOcorrencia(e: EventoIcs): string | null {
+  return e.uid ? `${e.uid}|${e.dtstart.toISOString()}` : null;
+}
+
 // ─── Matching evento → cliente ───────────────────────────────────────────────
 // Prioridade: e-mail do participante > nome do cliente no título/descrição >
 // telefone do cliente na descrição.
@@ -398,42 +431,126 @@ function mencionaCliente(cliente: Cliente, e: EventoIcs, contagemPrimeiroNome: M
  * por nome. O organizador e o próprio consultor não contam: um compromisso que o consultor criou
  * sozinho, com o nome do cliente no título, é justamente o caso que deve casar.
  */
-function bloqueadoPorConvidados(cliente: Cliente, e: EventoIcs, emailsProprios: Set<string>): boolean {
+function bloqueadoPorConvidados(cliente: Cliente, e: EventoIcs, emailsProprios: Set<string>, exigirConvidado = false): boolean {
   const emailCliente = cliente.email ? cliente.email.trim().toLowerCase() : null;
-  if (!emailCliente) return false;
   const lista = convidados(e, emailsProprios);
-  return lista.length > 0 && !lista.includes(emailCliente);
+  if (lista.length === 0) return false;
+  // Sem categoria para confirmar, um evento com convidados de fora só serve se o cliente for um deles.
+  if (!emailCliente) return exigirConvidado;
+  return !lista.includes(emailCliente);
 }
+
+/**
+ * Todos os eventos que podem ser deste cliente, pela ordem de força da prova: e-mail do convidado,
+ * nome no título ou descrição, telefone na descrição. `exigirConvidado` vale quando o feed não tem
+ * categorias: aí nome e telefone só contam em evento sem convidados de fora.
+ */
+function provasDoCliente(
+  cliente: Cliente,
+  eventos: EventoIcs[],
+  contagemPrimeiroNome: Map<string, number>,
+  emailsProprios: Set<string>,
+  exigirConvidado: boolean
+): EventoIcs[][] {
+  const emailCliente = cliente.email ? cliente.email.trim().toLowerCase() : null;
+  const porEmail = emailCliente
+    ? eventos.filter((e) => e.attendeeEmails.includes(emailCliente) || e.organizerEmail === emailCliente)
+    : [];
+  const porNome = cliente.nome
+    ? eventos.filter((e) =>
+      !bloqueadoPorConvidados(cliente, e, emailsProprios, exigirConvidado) && mencionaCliente(cliente, e, contagemPrimeiroNome)
+    )
+    : [];
+  const telDigitos = somenteDigitos(cliente.telefone || "");
+  const porTelefone = telDigitos.length >= 8
+    ? eventos.filter((e) =>
+      !bloqueadoPorConvidados(cliente, e, emailsProprios, exigirConvidado) &&
+      somenteDigitos(`${e.summary} ${e.description}`).includes(telDigitos)
+    )
+    : [];
+  return [porEmail, porNome, porTelefone];
+}
+
+export function eventosDoCliente(
+  cliente: Cliente,
+  eventos: EventoIcs[],
+  contagemPrimeiroNome: Map<string, number>,
+  emailsProprios: Set<string> = new Set(),
+  exigirConvidado = false
+): EventoIcs[] {
+  return provasDoCliente(cliente, eventos, contagemPrimeiroNome, emailsProprios, exigirConvidado).find((l) => l.length > 0) ?? [];
+}
+
+const maisProximo = (lista: EventoIcs[]) => lista.reduce((prox, atual) => (atual.dtstart < prox.dtstart ? atual : prox));
 
 export function encontrarEventoCasado(
   cliente: Cliente,
   eventos: EventoIcs[],
   contagemPrimeiroNome: Map<string, number>,
-  emailsProprios: Set<string> = new Set()
+  emailsProprios: Set<string> = new Set(),
+  exigirConvidado = false
 ): EventoIcs | null {
-  const candidatos: EventoIcs[] = [];
-  const emailCliente = cliente.email ? cliente.email.trim().toLowerCase() : null;
+  const candidatos = eventosDoCliente(cliente, eventos, contagemPrimeiroNome, emailsProprios, exigirConvidado);
+  // O compromisso mais próximo: é ele que a Agenda precisa mostrar.
+  return candidatos.length > 0 ? maisProximo(candidatos) : null;
+}
 
-  if (emailCliente) {
-    candidatos.push(...eventos.filter((e) => e.attendeeEmails.includes(emailCliente) || e.organizerEmail === emailCliente));
-  }
-  if (candidatos.length === 0 && cliente.nome) {
-    candidatos.push(
-      ...eventos.filter((e) =>
-        !bloqueadoPorConvidados(cliente, e, emailsProprios) && mencionaCliente(cliente, e, contagemPrimeiroNome)
-      )
-    );
-  }
-  if (candidatos.length === 0 && cliente.telefone) {
-    const telDigitos = somenteDigitos(cliente.telefone);
-    if (telDigitos.length >= 8) {
-      candidatos.push(...eventos.filter((e) => somenteDigitos(`${e.summary} ${e.description}`).includes(telDigitos)));
+export interface ResultadoCasamento {
+  /** clienteId → evento casado. */
+  casados: Map<string, EventoIcs>;
+  /** Eventos que citaram mais clientes do que uma reunião comporta. */
+  grupos: Array<{ evento: EventoIcs; clientes: number }>;
+  /** Eventos que poderiam casar (com categoria Cliente quando o feed tem categorias). */
+  elegiveis: EventoIcs[];
+  /** Eventos que pertencem a algum cliente, mesmo não sendo o mais próximo dele. */
+  comCliente: Set<EventoIcs>;
+  usaCategorias: boolean;
+}
+
+/**
+ * Casa todos os clientes de uma vez. Evento marcado com outra categoria (treinamento, mentoria) fica de
+ * fora quando o feed tem categorias, e uma ocorrência que bate com mais de MAX_CLIENTES_POR_EVENTO
+ * clientes é tratada como evento de grupo e não vira reunião de nenhum deles.
+ */
+export function casarClientes(
+  clientes: Cliente[],
+  eventos: EventoIcs[],
+  contagemPrimeiroNome: Map<string, number>,
+  emailsProprios: Set<string> = new Set()
+): ResultadoCasamento {
+  const usaCategorias = feedUsaCategorias(eventos);
+  const elegiveis = usaCategorias ? eventos.filter(ehCategoriaCliente) : eventos;
+  const exigirConvidado = !usaCategorias;
+
+  const candidatosPorCliente = new Map<string, EventoIcs[]>();
+  const clientesPorEvento = new Map<EventoIcs, Set<string>>();
+  for (const cliente of clientes) {
+    const provas = provasDoCliente(cliente, elegiveis, contagemPrimeiroNome, emailsProprios, exigirConvidado);
+    candidatosPorCliente.set(cliente.id, provas.find((l) => l.length > 0) ?? []);
+    // Para achar evento de grupo conta qualquer menção ao cliente, mesmo bloqueada pelos convidados ou
+    // de quem já tem prova mais forte em outro evento.
+    const mencoes = elegiveis.filter((e) => mencionaCliente(cliente, e, contagemPrimeiroNome));
+    for (const e of new Set([...provas.flat(), ...mencoes])) {
+      const set = clientesPorEvento.get(e) ?? new Set<string>();
+      set.add(cliente.id);
+      clientesPorEvento.set(e, set);
     }
   }
 
-  if (candidatos.length === 0) return null;
-  // O compromisso mais próximo: é ele que a Agenda precisa mostrar.
-  return candidatos.reduce((prox, atual) => (atual.dtstart < prox.dtstart ? atual : prox));
+  const grupos: ResultadoCasamento["grupos"] = [];
+  for (const [evento, ids] of clientesPorEvento) {
+    if (ids.size > MAX_CLIENTES_POR_EVENTO) grupos.push({ evento, clientes: ids.size });
+  }
+  const deGrupo = new Set(grupos.map((g) => g.evento));
+
+  const casados = new Map<string, EventoIcs>();
+  const comCliente = new Set<EventoIcs>();
+  for (const [clienteId, lista] of candidatosPorCliente) {
+    const validos = lista.filter((e) => !deGrupo.has(e));
+    validos.forEach((e) => comCliente.add(e));
+    if (validos.length > 0) casados.set(clienteId, maisProximo(validos));
+  }
+  return { casados, grupos, elegiveis, comCliente, usaCategorias };
 }
 
 /** Por que um evento futuro não casou com nenhum cliente (diagnóstico da tela de Configurações). */
@@ -441,9 +558,12 @@ export function motivoSemCliente(
   e: EventoIcs,
   clientes: Cliente[],
   contagemPrimeiroNome: Map<string, number>,
-  emailsProprios: Set<string>
+  emailsProprios: Set<string>,
+  usaCategorias = false
 ): string {
-  const bloqueado = clientes.find((c) => mencionaCliente(c, e, contagemPrimeiroNome) && bloqueadoPorConvidados(c, e, emailsProprios));
-  if (bloqueado) return `Cita ${bloqueado.nome}, mas o e-mail cadastrado não está entre os convidados`;
+  if (usaCategorias && !ehCategoriaCliente(e)) return "Sem a categoria Cliente no Outlook";
+  const citado = clientes.find((c) => mencionaCliente(c, e, contagemPrimeiroNome) && bloqueadoPorConvidados(c, e, emailsProprios, !usaCategorias));
+  if (citado?.email) return `Cita ${citado.nome}, mas o e-mail cadastrado não está entre os convidados`;
+  if (citado) return `Cita ${citado.nome}, mas tem convidados de fora e o cliente não tem e-mail cadastrado`;
   return "Nenhum cliente com esse nome, e-mail ou telefone";
 }
