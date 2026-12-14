@@ -21,6 +21,10 @@ export interface DiagnosticoCalendario {
   eventos_futuros: number;
   clientes_casados: number;
   sem_cliente: { data: string; titulo: string; motivo: string }[];
+  /** Eventos que citaram mais de 2 clientes: tratados como de grupo e não vinculados. */
+  grupos?: { data: string; titulo: string; clientes: number }[];
+  /** O que o feed exporta: sem convidados nem categorias, o casamento depende só do nome. */
+  feed?: { eventos_com_convidados: number; eventos_categoria_cliente: number; usa_categorias: boolean };
 }
 
 export const calendarioService = {

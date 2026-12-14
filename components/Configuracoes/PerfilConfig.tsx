@@ -308,6 +308,29 @@ const PerfilConfig: React.FC = () => {
             <p className="text-[12px] text-main font-medium">
               {conexao.ultimo_diagnostico.clientes_casados} cliente(s) vinculado(s) · {conexao.ultimo_diagnostico.eventos_futuros} evento(s) futuro(s) lido(s)
             </p>
+            {conexao.ultimo_diagnostico.feed && (
+              <p className="text-[11px] text-muted leading-snug">
+                {conexao.ultimo_diagnostico.feed.eventos_com_convidados} evento(s) com convidados ·{' '}
+                {conexao.ultimo_diagnostico.feed.usa_categorias
+                  ? `${conexao.ultimo_diagnostico.feed.eventos_categoria_cliente} com a categoria Cliente (só esses são vinculados)`
+                  : 'o calendário não exporta categorias: marque as reuniões com a categoria Cliente no Outlook e publique com todos os detalhes para filtrar melhor'}
+              </p>
+            )}
+            {(conexao.ultimo_diagnostico.grupos?.length ?? 0) > 0 && (
+              <details>
+                <summary className="text-[11px] font-semibold text-muted cursor-pointer">
+                  {conexao.ultimo_diagnostico.grupos!.length} evento(s) de grupo ignorado(s)
+                </summary>
+                <ul className="mt-2 space-y-1.5 max-h-56 overflow-y-auto custom-scrollbar">
+                  {conexao.ultimo_diagnostico.grupos!.map((e, i) => (
+                    <li key={i} className="text-[11px] leading-snug">
+                      <span className="text-main font-medium">{formatarData(e.data)} · {e.titulo}</span>
+                      <span className="block text-faint">Cita {e.clientes} clientes: não vira reunião de nenhum</span>
+                    </li>
+                  ))}
+                </ul>
+              </details>
+            )}
             {conexao.ultimo_diagnostico.sem_cliente.length > 0 && (
               <details>
                 <summary className="text-[11px] font-semibold text-muted cursor-pointer">

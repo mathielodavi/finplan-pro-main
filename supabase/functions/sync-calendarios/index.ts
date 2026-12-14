@@ -13,9 +13,12 @@ import { createClient, SupabaseClient } from "https://esm.sh/@supabase/supabase-
 import { serve } from "https://deno.land/std@0.177.0/http/server.ts";
 import {
   Cliente,
+  EventoDeGrupo,
   EventoIcs,
   EventoSemCliente,
-  encontrarEventoCasado,
+  casarClientes,
+  chaveOcorrencia,
+  ehCategoriaCliente,
   eventosAPartirDe,
   motivoSemCliente,
   parsearEventosIcs,
@@ -39,17 +42,15 @@ function diaBrasilia(data: Date | string): string {
 
 /**
  * Sincroniza a reunião do evento casado (criando ou atualizando — nunca duplicando, graças ao
- * índice único parcial por cliente_id em calendario_evento_uid).
+ * índice único parcial por cliente_id em calendario_evento_uid). `chave` identifica a ocorrência
+ * (UID + data), porque o UID se repete em toda a série.
  */
-async function sincronizarReuniao(supabase: SupabaseClient, clienteId: string, evento: EventoIcs) {
-  // Só reaproveita a reunião "gerenciada pelo sync" se ela ainda estiver 'agendada'. Sem esse
-  // filtro, quando o consultor marcava a reunião como 'realizada' (com notas), a PRÓXIMA ocorrência
-  // de um evento recorrente "roubava" essa mesma linha na próxima sincronização e sobrescrevia
-  // status/data — a reunião concluída reaparecia como pendente. Ver índice único parcial em
-  // supabase_migration_reunioes_sync_status_fix.sql, que só proíbe duplicar uma reunião AGENDADA.
+async function sincronizarReuniao(supabase: SupabaseClient, clienteId: string, evento: EventoIcs, chave: string) {
+  // Só a reunião "gerenciada pelo sync" ainda 'agendada' é reaproveitada: uma já marcada como
+  // realizada nunca é tocada. Ver supabase_migration_reunioes_sync_status_fix.sql.
   const { data: gerenciada, error: errBuscaReuniao } = await supabase
     .from("reunioes")
-    .select("id")
+    .select("id, data_reuniao, calendario_evento_uid")
     .eq("cliente_id", clienteId)
     .eq("status", "agendada")
     .not("calendario_evento_uid", "is", null)
@@ -58,9 +59,17 @@ async function sincronizarReuniao(supabase: SupabaseClient, clienteId: string, e
 
   let reuniaoExistente: { id: string } | null = gerenciada;
 
-  // Ainda não há reunião gerenciada pelo sync: em vez de criar uma nova (duplicando a agenda),
-  // adota um agendamento manual — de preferência o do mesmo dia do evento, depois o próximo futuro
-  // e, por último, o mais antigo.
+  // Reunião vinculada que já passou e é de outra ocorrência: aconteceu (ou faltou) e precisa ser
+  // marcada por você. Ela sai do vínculo, com data e link preservados, e o novo evento vira outra
+  // reunião — antes era reaproveitada e o agendamento anterior sumia.
+  if (gerenciada && gerenciada.calendario_evento_uid !== chave && new Date(gerenciada.data_reuniao).getTime() < Date.now()) {
+    const { error } = await supabase.from("reunioes").update({ calendario_evento_uid: null }).eq("id", gerenciada.id);
+    if (error) throw error;
+    reuniaoExistente = null;
+  }
+
+  // Sem reunião gerenciada, adota um agendamento manual só se for do mesmo dia do evento. Adotar o
+  // próximo ou o mais antigo trocava a data de reuniões que não tinham relação com o evento.
   if (!reuniaoExistente) {
     const { data: manuais, error: errBuscaManual } = await supabase
       .from("reunioes")
@@ -72,18 +81,13 @@ async function sincronizarReuniao(supabase: SupabaseClient, clienteId: string, e
     if (errBuscaManual) throw errBuscaManual;
 
     const lista = (manuais ?? []) as Array<{ id: string; data_reuniao: string }>;
-    const agora = Date.now();
-    reuniaoExistente =
-      lista.find((m) => diaBrasilia(m.data_reuniao) === diaBrasilia(evento.dtstart)) ??
-      lista.find((m) => new Date(m.data_reuniao).getTime() >= agora) ??
-      lista[0] ??
-      null;
+    reuniaoExistente = lista.find((m) => diaBrasilia(m.data_reuniao) === diaBrasilia(evento.dtstart)) ?? null;
   }
 
   const payloadReuniao = {
     data_reuniao: evento.dtstart.toISOString(),
     status: "agendada",
-    calendario_evento_uid: evento.uid,
+    calendario_evento_uid: chave,
     link_reuniao: evento.linkReuniao,
   };
 
@@ -177,16 +181,13 @@ serve(async (_req: Request) => {
           contagemPrimeiroNome.set(pn, (contagemPrimeiroNome.get(pn) || 0) + 1);
         }
 
+        const casamento = casarClientes(clientes, eventosFuturos, contagemPrimeiroNome, emailsProprios);
         const casados: Array<{ id: string; nome: string; evento: EventoIcs }> = [];
         const naoCasados: string[] = [];
-
         for (const cliente of clientes) {
-          const eventoCasado = encontrarEventoCasado(cliente, eventosFuturos, contagemPrimeiroNome, emailsProprios);
-          if (eventoCasado) {
-            casados.push({ id: cliente.id, nome: cliente.nome, evento: eventoCasado });
-          } else {
-            naoCasados.push(cliente.id);
-          }
+          const evento = casamento.casados.get(cliente.id);
+          if (evento) casados.push({ id: cliente.id, nome: cliente.nome, evento });
+          else naoCasados.push(cliente.id);
         }
 
         // Reunião primeiro, flag depois: a flag só fica true se a reunião foi gravada. Erro em um
@@ -194,7 +195,8 @@ serve(async (_req: Request) => {
         const errosClientes: string[] = [];
         for (const c of casados) {
           try {
-            if (c.evento.uid) await sincronizarReuniao(supabase, c.id, c.evento);
+            const chave = chaveOcorrencia(c.evento);
+            if (chave) await sincronizarReuniao(supabase, c.id, c.evento, chave);
             const { error: errUpdate } = await supabase
               .from("clientes")
               .update({ em_agenda_externa: true, em_agenda_ate: c.evento.dtstart.toISOString().split("T")[0] })
@@ -218,18 +220,29 @@ serve(async (_req: Request) => {
           if (errReset) throw errReset;
         }
 
-        // Diagnóstico: compromissos próximos que nenhum cliente reconhece.
+        // Diagnóstico: compromissos próximos que nenhum cliente reconhece, eventos de grupo e o que o
+        // feed exporta (sem convidados ou categorias, o casamento fica limitado ao nome).
         const limite = hoje.getTime() + JANELA_DIAGNOSTICO_DIAS * 24 * 60 * 60 * 1000;
+        const deGrupo = new Set(casamento.grupos.map((g) => g.evento));
         const semCliente: EventoSemCliente[] = eventosFuturos
           .filter((e) => e.dtstart.getTime() <= limite)
-          .filter((e) => !clientes.some((c) => encontrarEventoCasado(c, [e], contagemPrimeiroNome, emailsProprios)))
+          .filter((e) => !casamento.comCliente.has(e) && !deGrupo.has(e))
           .sort((a, b) => a.dtstart.getTime() - b.dtstart.getTime())
           .slice(0, MAX_ITENS_DIAGNOSTICO)
           .map((e) => ({
             data: e.dtstart.toISOString(),
             titulo: e.summary || "(sem título)",
-            motivo: motivoSemCliente(e, clientes, contagemPrimeiroNome, emailsProprios),
+            motivo: motivoSemCliente(e, clientes, contagemPrimeiroNome, emailsProprios, casamento.usaCategorias),
           }));
+        const grupos: EventoDeGrupo[] = casamento.grupos
+          .sort((a, b) => a.evento.dtstart.getTime() - b.evento.dtstart.getTime())
+          .slice(0, MAX_ITENS_DIAGNOSTICO)
+          .map((g) => ({ data: g.evento.dtstart.toISOString(), titulo: g.evento.summary || "(sem título)", clientes: g.clientes }));
+        const feed = {
+          eventos_com_convidados: eventosFuturos.filter((e) => e.attendeeEmails.length > 0).length,
+          eventos_categoria_cliente: eventosFuturos.filter(ehCategoriaCliente).length,
+          usa_categorias: casamento.usaCategorias,
+        };
 
         await supabase
           .from("calendario_conexoes")
@@ -242,6 +255,8 @@ serve(async (_req: Request) => {
               eventos_futuros: eventosFuturos.length,
               clientes_casados: casados.length - errosClientes.length,
               sem_cliente: semCliente,
+              grupos,
+              feed,
             },
           })
           .eq("id", conexao.id);
